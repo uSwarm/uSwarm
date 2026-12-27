@@ -50,6 +50,8 @@ CURATED_DFLASH_MAP: Dict[str, str] = {
     "qwen/qwen3.8-27b": "incoai/Qwen3.8-27B-DFlash2",
     "qwen/qwen3.8-flash-next": "incoai/Qwen3.8-Flash-Next-DFlash2",
     "qwen/qwen3.6-35b-a3b": "incoai/Qwen3.6-35B-A3B-DFlash2",
+    "meta-models/muse-glimmer-1.5-30b": "incoai/Muse-Glimmer-30B-DFlash2",
+    "meta-models/muse-glimmer-30b": "incoai/Muse-Glimmer-30B-DFlash2",
 }
 
 # Curated verified safetensors EAGLE-3 draft heads (exact verifier match, zero pickle/remote code).
@@ -154,6 +156,9 @@ def _verify_hf_dflash_candidate(repo_id: str, target_hidden: int, target_vocab: 
         return None
     cfg = _http_json(f"https://huggingface.co/{repo_id}/resolve/main/config.json", timeout=timeout)
     if not isinstance(cfg, dict) or not _is_dflash_config(cfg):
+        return None
+    # PyTorch DFlashDraftHead expects unquantized floating-point safetensors weights (not MLX/AWQ/GPTQ packed tensors).
+    if cfg.get("quantization") or cfg.get("quantization_config"):
         return None
     cand_hidden = int(cfg.get("hidden_size") or 0)
     cand_vocab = int(cfg.get("vocab_size") or 0)

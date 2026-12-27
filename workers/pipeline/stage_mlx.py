@@ -267,12 +267,17 @@ class UniversalPartialMLXModel(nn.Module):
         self.hidden_size = int(text_cfg["hidden_size"])
         self.vocab_size = int(text_cfg["vocab_size"])
 
-        # Gemma 2/3 scale embeddings by sqrt(hidden_size) and Gemma 2 supports final_logit_softcapping.
+        # Gemma 2/3 scale embeddings by sqrt(hidden_size); Muse Glimmer applies a scaleless
+        # RMSNorm (`embed_eps`) on token embeddings and `output_multiplier` before softcap.
         self.embed_scale: Optional[float] = (
             math.sqrt(float(self.hidden_size))
             if self.model_type in ("gemma", "gemma2", "gemma3", "gemma3_text")
             else None
         )
+        raw_embed_eps = getattr(inner, "embed_eps", None)
+        self.embed_norm_eps: Optional[float] = float(raw_embed_eps) if raw_embed_eps is not None else None
+        raw_out_mult = text_cfg.get("output_multiplier")
+        self.output_multiplier: Optional[float] = float(raw_out_mult) if raw_out_mult is not None else None
         self.final_logit_softcapping: Optional[float] = text_cfg.get("final_logit_softcapping")
 
         # Keep ONLY owned submodules so unowned layers are never materialized or evaluated.
@@ -319,11 +324,14 @@ class UniversalPartialMLXModel(nn.Module):
             try:
                 embed_mod = self.embed_tokens
                 embed_scale = self.embed_scale
+                embed_norm_eps = self.embed_norm_eps
 
                 def _embed_proj(tok_ids: mx.array) -> mx.array:
                     h = embed_mod(tok_ids)
                     if embed_scale is not None:
                         h = h * mx.array(embed_scale, dtype=h.dtype)
+                    if embed_norm_eps is not None:
+                        h = mx.fast.rms_norm(h, None, embed_norm_eps)
                     return h
 
                 compiled_emb = mx.compile(_embed_proj, inputs=embed_mod.state, shapeless=True)
@@ -338,11 +346,14 @@ class UniversalPartialMLXModel(nn.Module):
                 norm_mod = self.norm
                 has_head = hasattr(self, "lm_head")
                 head_mod = self.lm_head if has_head else self.embed_tokens
+                out_mult = float(self.output_multiplier) if self.output_multiplier is not None else 1.0
                 softcap = float(self.final_logit_softcapping) if self.final_logit_softcapping else 0.0
 
                 def _lm_head_proj(h: mx.array) -> mx.array:
                     h_n = norm_mod(h)
                     logits = head_mod(h_n) if has_head else head_mod.as_linear(h_n)
+                    if out_mult != 1.0:
+                        logits = logits * out_mult
                     if softcap:
                         logits = mx.tanh(logits / softcap) * softcap
                     return logits
@@ -411,10 +422,14 @@ class UniversalPartialMLXModel(nn.Module):
                     h = self.embed_tokens(x)
                     if self.embed_scale is not None:
                         h = h * mx.array(self.embed_scale, dtype=h.dtype)
+                    if self.embed_norm_eps is not None:
+                        h = mx.fast.rms_norm(h, None, self.embed_norm_eps)
             else:
                 h = self.embed_tokens(x)
                 if self.embed_scale is not None:
                     h = h * mx.array(self.embed_scale, dtype=h.dtype)
+                if self.embed_norm_eps is not None:
+                    h = mx.fast.rms_norm(h, None, self.embed_norm_eps)
         else:
             h = x
 
@@ -463,6 +478,8 @@ class UniversalPartialMLXModel(nn.Module):
             logits = self.lm_head(h)
         else:
             logits = self.embed_tokens.as_linear(h)
+        if self.output_multiplier is not None and float(self.output_multiplier) != 1.0:
+            logits = logits * float(self.output_multiplier)
         if self.final_logit_softcapping:
             cap = float(self.final_logit_softcapping)
             logits = mx.tanh(logits / cap) * cap

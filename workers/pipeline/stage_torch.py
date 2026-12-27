@@ -581,6 +581,10 @@ def _index_safetensors(model_dir: Path) -> Dict[str, Path]:
 
 def _extract_backbone(full_model: nn.Module) -> Tuple[nn.Module, nn.Module, str]:
     """Unwrap `(lm_container, transformer_backbone, ckpt_prefix)` across standard CausalLM & VLM text backbones."""
+    if hasattr(full_model, "model") and hasattr(full_model.model, "language_model"):
+        inner_lm = full_model.model.language_model
+        if hasattr(inner_lm, "layers"):
+            return full_model, inner_lm, "model.language_model."
     if hasattr(full_model, "language_model"):
         lm = full_model.language_model
         if hasattr(lm, "model") and hasattr(lm.model, "layers"):
@@ -685,6 +689,7 @@ class UniversalPartialTorchModule(nn.Module):
         self.wire_hidden_size = int(config.hidden_size) * self.hc_count
 
         # Note: HF's Gemma2/Gemma3 embed_tokens (Gemma2ScaledWordEmbedding) already applies sqrt(hidden_size) internally.
+        self.output_multiplier: Optional[float] = getattr(config, "output_multiplier", None)
         self.final_logit_softcapping: Optional[float] = getattr(config, "final_logit_softcapping", None)
 
         all_types = getattr(config, "layer_types", None)
@@ -695,6 +700,12 @@ class UniversalPartialTorchModule(nn.Module):
             else:
                 all_types = ["full_attention"] * self.num_layers
         self.layer_types: List[str] = [all_types[i] for i in range(start_layer, end_layer)]
+        raw_rope_thetas = getattr(config, "layer_rope_theta", None)
+        self.layer_uses_rope: List[bool] = (
+            [bool(raw_rope_thetas[i]) for i in range(start_layer, end_layer)]
+            if (isinstance(raw_rope_thetas, (list, tuple)) and len(raw_rope_thetas) >= end_layer)
+            else [True] * (end_layer - start_layer)
+        )
         self.has_linear_attention = "linear_attention" in self.layer_types
         self.has_indexed_attention = "indexed_attention" in self.layer_types
         self.uses_mrope = bool(
@@ -716,15 +727,35 @@ class UniversalPartialTorchModule(nn.Module):
 
         # Instantiate full architecture on zero-memory meta device, then keep ONLY owned slices!
         # Prefer SDPA (FlashAttention-2 / ROCm CK / Metal SDPA), falling back to eager for models
-        # like Gemma 2 whose attention soft-capping does not support SDPA.
-        with torch.device("meta"):
+        # like Gemma 2 whose attention soft-capping does not support SDPA, and to
+        # AutoModelForMultimodalLM for VLM-only HF classes (e.g. MuseGlimmerForConditionalGeneration).
+        def _build_meta_model(cfg: Any) -> nn.Module:
             try:
-                full = AutoModelForCausalLM.from_config(config)
+                return AutoModelForCausalLM.from_config(cfg)
             except ValueError as err:
-                if "scaled_dot_product_attention" not in str(err) and "sdpa" not in str(err).lower():
-                    raise
-                config._attn_implementation = "eager"
-                full = AutoModelForCausalLM.from_config(config)
+                msg = str(err).lower()
+                if "scaled_dot_product_attention" in msg or "sdpa" in msg:
+                    cfg._attn_implementation = "eager"
+                    return AutoModelForCausalLM.from_config(cfg)
+                outer_cfg = getattr(cfg, "_uswarm_outer_config", None)
+                if outer_cfg is not None:
+                    import transformers as _tf
+
+                    auto_mm = getattr(_tf, "AutoModelForMultimodalLM", None) or getattr(_tf, "AutoModelForImageTextToText", None)
+                    if auto_mm is not None:
+                        try:
+                            return auto_mm.from_config(outer_cfg)
+                        except ValueError as mm_err:
+                            if "scaled_dot_product_attention" in str(mm_err).lower() or "sdpa" in str(mm_err).lower():
+                                outer_cfg._attn_implementation = "eager"
+                                if getattr(outer_cfg, "text_config", None) is not None:
+                                    outer_cfg.text_config._attn_implementation = "eager"
+                                return auto_mm.from_config(outer_cfg)
+                            raise
+                raise
+
+        with torch.device("meta"):
+            full = _build_meta_model(config)
         lm, inner, ckpt_prefix = _extract_backbone(full)
         self.ckpt_prefix = ckpt_prefix
 
@@ -1454,6 +1485,8 @@ def _load_hf_config_safe(model_path: Path) -> Any:
     try:
         raw_cfg = AutoConfig.from_pretrained(str(model_path), local_files_only=True)
         config = getattr(raw_cfg, "text_config", None) or raw_cfg
+        if config is not raw_cfg:
+            config._uswarm_outer_config = raw_cfg
     except ValueError:
         # Handle VLM / custom-named or preview-renamed configs (e.g. moonshotai/Kimi-K2.5 `kimi_k25`
         # wrapping `deepseek_v3`, or `qwen4_moe`/`qwen4_moe_text` on transformers builds that register
@@ -4615,7 +4648,11 @@ def _run_stage_layers_graphed(
         if sig["has_conv_mask"]:
             kw["conv_mask"] = None
         if sig["has_pos_emb"]:
-            kw["position_embeddings"] = pos_emb_by_type.get(ltype) or next(iter(pos_emb_by_type.values()))
+            kw["position_embeddings"] = (
+                None
+                if not mod.layer_uses_rope[local_idx]
+                else (pos_emb_by_type.get(ltype) or next(iter(pos_emb_by_type.values())))
+            )
         if sig["has_pos_ids"]:
             kw["position_ids"] = pos_rot
         if sig["has_use_cache"]:
@@ -4635,6 +4672,8 @@ def _run_stage_layers_graphed(
             hidden_states = mod.norm(hidden_states)
         assert mod.lm_head is not None
         logits = mod.lm_head(hidden_states)
+        if mod.output_multiplier is not None and float(mod.output_multiplier) != 1.0:
+            logits = logits * float(mod.output_multiplier)
         if mod.final_logit_softcapping:
             cap = float(mod.final_logit_softcapping)
             logits = torch.tanh(logits / cap) * cap
@@ -6595,8 +6634,12 @@ class TorchStageBackend:
                             f"Layer {self.model.start_layer + local_idx} requires Per-Layer Embedding token IDs (ple_input_ids) — keep PLE layers on Head in Shielded Privacy mode"
                         )
                 if sig["has_pos_emb"] and pos_emb_by_type:
-                    kwargs["position_embeddings"] = _move_to_device(
-                        pos_emb_by_type.get(ltype) or next(iter(pos_emb_by_type.values())), ldev
+                    kwargs["position_embeddings"] = (
+                        None
+                        if not self.model.layer_uses_rope[local_idx]
+                        else _move_to_device(
+                            pos_emb_by_type.get(ltype) or next(iter(pos_emb_by_type.values())), ldev
+                        )
                     )
                 if sig["has_pos_ids"]:
                     kwargs["position_ids"] = _move_to_device(position_ids, ldev)
@@ -6677,6 +6720,8 @@ class TorchStageBackend:
         if self.model.norm is not None:
             h_for_head = self.model.norm(h_for_head)
         logits = self.model.lm_head(h_for_head)
+        if self.model.output_multiplier is not None and float(self.model.output_multiplier) != 1.0:
+            logits = logits * float(self.model.output_multiplier)
         if self.model.final_logit_softcapping:
             cap = float(self.model.final_logit_softcapping)
             logits = torch.tanh(logits / cap) * cap
@@ -6957,8 +7002,12 @@ class TorchStageBackend:
             ltype = self.model.layer_types[local_idx]
             kwargs: dict[str, Any] = {"attention_mask": _move_to_device(causal_mask_mapping.get(ltype, causal_mask), ldev)}
             if sig["has_pos_emb"] and pos_emb_by_type:
-                kwargs["position_embeddings"] = _move_to_device(
-                    pos_emb_by_type.get(ltype) or next(iter(pos_emb_by_type.values())), ldev
+                kwargs["position_embeddings"] = (
+                    None
+                    if not self.model.layer_uses_rope[local_idx]
+                    else _move_to_device(
+                        pos_emb_by_type.get(ltype) or next(iter(pos_emb_by_type.values())), ldev
+                    )
                 )
             if sig["has_pos_ids"]:
                 kwargs["position_ids"] = _move_to_device(position_ids, ldev)
@@ -6986,6 +7035,8 @@ class TorchStageBackend:
         if self.model.norm is not None:
             hidden_states = self.model.norm(hidden_states)
         logits = self.model.lm_head(hidden_states)
+        if self.model.output_multiplier is not None and float(self.model.output_multiplier) != 1.0:
+            logits = logits * float(self.model.output_multiplier)
         if self.model.final_logit_softcapping:
             cap = float(self.model.final_logit_softcapping)
             logits = torch.tanh(logits / cap) * cap
@@ -7086,8 +7137,12 @@ class TorchStageBackend:
             if sig["has_ple_ids"] and ple_input_ids is not None:
                 kwargs["ple_input_ids"] = _move_to_device(ple_input_ids, ldev)
             if sig["has_pos_emb"] and pos_emb_by_type:
-                kwargs["position_embeddings"] = _move_to_device(
-                    pos_emb_by_type.get(ltype) or next(iter(pos_emb_by_type.values())), ldev
+                kwargs["position_embeddings"] = (
+                    None
+                    if not self.model.layer_uses_rope[local_idx]
+                    else _move_to_device(
+                        pos_emb_by_type.get(ltype) or next(iter(pos_emb_by_type.values())), ldev
+                    )
                 )
             if sig["has_pos_ids"]:
                 kwargs["position_ids"] = _move_to_device(position_ids, ldev)
@@ -7126,6 +7181,8 @@ class TorchStageBackend:
         if self.model.norm is not None:
             hidden_states = self.model.norm(hidden_states)
         logits = self.model.lm_head(hidden_states)
+        if self.model.output_multiplier is not None and float(self.model.output_multiplier) != 1.0:
+            logits = logits * float(self.model.output_multiplier)
         if self.model.final_logit_softcapping:
             cap = float(self.model.final_logit_softcapping)
             logits = torch.tanh(logits / cap) * cap
