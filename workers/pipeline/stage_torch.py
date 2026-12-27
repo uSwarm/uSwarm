@@ -974,13 +974,20 @@ class UniversalPartialTorchModule(nn.Module):
         state_dict: Dict[str, torch.Tensor] = {}
         loaded_ckpt: Dict[Tuple[str, torch.device], torch.Tensor] = {}
         loaded_bytes = 0
-        # Stream layer weights via CPU when post-load CUDA quantization (4-bit/8-bit) will shrink them,
-        # so 16-24 GB consumer GPUs (T4 / RTX 3090 / L4) NEVER OOM holding full 16-bit weights before quantizing!
+        # Stream layer weights via CPU when post-load CUDA quantization (4-bit/8-bit) or TP>1 sharding
+        # will shrink them, so GPUs NEVER OOM holding full unsharded 16-bit weights before sharding/quantizing!
         stream_quant_via_cpu = (quantize_bits in (4, 8)) and (not prequant_specs) and (not fused_expert_specs) and (device.type == "cuda")
+        stream_tp_via_cpu = (tp_size > 1) and (not prequant_specs) and (not fused_expert_specs) and (device.type == "cuda")
+        stream_via_cpu = stream_quant_via_cpu or stream_tp_via_cpu
+        tie_emb = bool(getattr(self.config, "tie_word_embeddings", False))
         for shard_path, pairs in by_shard.items():
             with safe_open(str(shard_path), framework="pt", device="cpu") as f:
                 for local_key, ckpt_key in pairs:
-                    tdev = torch.device("cpu") if (stream_quant_via_cpu and local_key.startswith("layers.")) else _target_dev(local_key)
+                    stage_on_cpu = (
+                        (stream_via_cpu and local_key.startswith("layers."))
+                        or (stream_tp_via_cpu and not tie_emb and local_key.startswith(("embed_tokens.", "lm_head.")))
+                    )
+                    tdev = torch.device("cpu") if stage_on_cpu else _target_dev(local_key)
                     ck = (ckpt_key, tdev)
                     if ck in loaded_ckpt:
                         state_dict[local_key] = loaded_ckpt[ck]
@@ -3645,10 +3652,72 @@ class _TensorParallelBlockFP8RowLinear(nn.Module):
         return out
 
 
+class _DistributedParallelEmbedding(nn.Module):
+    """Distributed vocab-sharded `embed_tokens` across TP ranks (`tp_size > 1`).
+
+    Preserves any post-embedding norm (`embed_norm`, e.g. MuseGlimmerTextNormedEmbedding) or
+    `embed_scale` (Gemma) in `forward()`, while exposing `raw_embed()` for DFlash/EAGLE-3 drafters
+    that require raw un-normed token embeddings with zero extra VRAM.
+    """
+
+    def __init__(
+        self,
+        embedding: nn.Embedding,
+        rank: int,
+        world_size: int,
+        group: Any = None,
+        device: Optional[torch.device] = None,
+    ) -> None:
+        super().__init__()
+        self.num_embeddings = int(embedding.num_embeddings)
+        self.embedding_dim = int(embedding.embedding_dim)
+        self.world_size = int(world_size)
+        self._group = group
+        self.shard_size = math.ceil(self.num_embeddings / self.world_size)
+        self.vocab_start = rank * self.shard_size
+        self.vocab_end = min(self.vocab_start + self.shard_size, self.num_embeddings)
+        w = embedding.weight.detach()
+        target_dev = device if device is not None else w.device
+        w_slice = w[self.vocab_start : self.vocab_end].to(device=target_dev).contiguous()
+        self.weight = nn.Parameter(w_slice, requires_grad=False)
+        post_norm = getattr(embedding, "embed_norm", None)
+        self.embed_norm: Optional[nn.Module] = post_norm.to(device=target_dev) if isinstance(post_norm, nn.Module) else None
+        scale_buf = getattr(embedding, "embed_scale", None)
+        if isinstance(scale_buf, torch.Tensor):
+            self.register_buffer("embed_scale", scale_buf.detach().to(device=target_dev), persistent=False)
+        else:
+            self.embed_scale = None
+
+    def raw_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        mask = (input_ids >= self.vocab_start) & (input_ids < self.vocab_end)
+        local_ids = torch.where(mask, input_ids - self.vocab_start, torch.zeros_like(input_ids))
+        out = torch.nn.functional.embedding(local_ids, self.weight)
+        out = out * mask.unsqueeze(-1).to(dtype=out.dtype)
+        dist = getattr(torch, "distributed", None)
+        if dist is not None and dist.is_available() and dist.is_initialized():
+            dist.all_reduce(out, op=dist.ReduceOp.SUM, group=self._group)
+        return out
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        out = self.raw_embed(input_ids)
+        if self.embed_norm is not None:
+            out = self.embed_norm(out)
+        if self.embed_scale is not None:
+            out = out * self.embed_scale.to(dtype=out.dtype)
+        return out
+
+
 class _DistributedParallelLmHead(nn.Module):
     """Distributed vocab-sharded `lm_head` across TP ranks (`tp_size > 1`), 100% CUDA/HIP Graph capturable."""
 
-    def __init__(self, linear: nn.Linear, rank: int, world_size: int, group: Any = None) -> None:
+    def __init__(
+        self,
+        linear: nn.Linear,
+        rank: int,
+        world_size: int,
+        group: Any = None,
+        device: Optional[torch.device] = None,
+    ) -> None:
         super().__init__()
         self.in_features = int(linear.in_features)
         self.out_features = int(linear.out_features)
@@ -3658,17 +3727,18 @@ class _DistributedParallelLmHead(nn.Module):
         start = rank * self.shard_size
         end = min(start + self.shard_size, self.out_features)
         w = linear.weight.detach()
-        w_slice = w[start:end].contiguous()
+        target_dev = device if device is not None else w.device
+        w_slice = w[start:end].to(device=target_dev).contiguous()
         if w_slice.shape[0] < self.shard_size:
             pad_rows = self.shard_size - w_slice.shape[0]
-            w_slice = torch.cat((w_slice, torch.zeros((pad_rows, self.in_features), device=w.device, dtype=w.dtype)), dim=0)
+            w_slice = torch.cat((w_slice, torch.zeros((pad_rows, self.in_features), device=target_dev, dtype=w.dtype)), dim=0)
         self.weight = nn.Parameter(w_slice, requires_grad=False)
         if linear.bias is not None:
             b = linear.bias.detach()
-            b_slice = b[start:end].contiguous()
+            b_slice = b[start:end].to(device=target_dev).contiguous()
             if b_slice.shape[0] < self.shard_size:
                 pad_rows = self.shard_size - b_slice.shape[0]
-                b_slice = torch.cat((b_slice, torch.zeros((pad_rows,), device=b.device, dtype=b.dtype)), dim=0)
+                b_slice = torch.cat((b_slice, torch.zeros((pad_rows,), device=target_dev, dtype=b.dtype)), dim=0)
             self.bias: Optional[nn.Parameter] = nn.Parameter(b_slice, requires_grad=False)
         else:
             self.bias = None
@@ -3904,11 +3974,17 @@ def _apply_torch_tensor_parallel(
                 k_p = getattr(attn, "k_proj", None)
                 v_p = getattr(attn, "v_proj", None)
                 o_p = getattr(attn, "o_proj", None)
-                if _can_col(q_p) and _can_col(k_p) and _can_col(v_p) and _can_row(o_p):
+                gate_p = getattr(attn, "gate_proj", None)
+                gate_ok = gate_p is None or (
+                    _can_col(gate_p) and q_p is not None and getattr(gate_p, "out_features", -1) == getattr(q_p, "out_features", -2)
+                )
+                if _can_col(q_p) and _can_col(k_p) and _can_col(v_p) and _can_row(o_p) and gate_ok:
                     attn.q_proj = _wrap_col(q_p)
                     attn.k_proj = _wrap_col(k_p)
                     attn.v_proj = _wrap_col(v_p)
                     attn.o_proj = _wrap_row(o_p)
+                    if gate_p is not None:
+                        attn.gate_proj = _wrap_col(gate_p)
                     for attr_name in ("num_heads", "num_attention_heads"):
                         if hasattr(attn, attr_name) and isinstance(getattr(attn, attr_name), int):
                             setattr(attn, attr_name, getattr(attn, attr_name) // eff_tp)
@@ -4335,6 +4411,8 @@ def _attach_hybrid_mlp_cuda_graphs(mod: nn.Module, default_device: torch.device,
     full-stage CUDA/HIP Graphs (Qwen4, Qwen3.5, DeepSeek-V3, Kimi K2.5, Mixtral, Gemma 2/3, etc.).
     """
     if default_device.type != "cuda":
+        return 0
+    if int(getattr(mod, "_tp_size", 1) or 1) > 1:
         return 0
     if os.environ.get("USWARM_HYBRID_MLP_GRAPHS", "1").strip().lower() in ("0", "false", "no", "off"):
         return 0
@@ -5578,6 +5656,13 @@ class TorchStageBackend:
                 loaded_bytes = int(loaded_bytes * 0.28)
             elif applied_bits == 8:
                 loaded_bytes = int(loaded_bytes * 0.52)
+        elif self.device.type == "cuda" and (applied_tp_size > 1 or load_tp_size > 1):
+            # Move TP-sharded (CPU-staged) layers onto their assigned GPU now that weights are 1/tp_size,
+            # leaving any CPU-offloaded PLE embeddings or MoE expert tables on CPU!
+            for l_idx, layer in enumerate(getattr(mod, "layers", [])):
+                target_dev = mod.layer_devices[l_idx] if l_idx < len(mod.layer_devices) else self.device
+                if not any(isinstance(sub, (_FP8OffloadEmbedding, _OffloadedFusedExperts)) for sub in layer.modules()):
+                    layer.to(target_dev)
         elif (
             quant_backend in ("checkpoint-fp8-to-int4", "checkpoint-compressed-int4", "checkpoint-fp8-block")
             and quantize_bits in (4, 8)
@@ -5645,6 +5730,27 @@ class TorchStageBackend:
             and getattr(mod.lm_head, "weight", None) is getattr(mod.embed_tokens, "weight", None)
         )
         if (
+            mod.is_first
+            and not is_tied
+            and self.tp_size > 1
+            and isinstance(mod.embed_tokens, nn.Embedding)
+            and mod.embed_tokens.num_embeddings >= 32768
+        ):
+            try:
+                embed_dev = self.layer_devices[0] if self.layer_devices else self.device
+                mod.embed_tokens = _DistributedParallelEmbedding(
+                    mod.embed_tokens,
+                    rank=int(getattr(mod, "_tp_rank", 0)),
+                    world_size=self.tp_size,
+                    group=getattr(mod, "_tp_group", None),
+                    device=embed_dev,
+                )
+            except Exception:
+                pass
+        if mod.embed_tokens is not None and self.device.type == "cuda":
+            embed_dev = self.layer_devices[0] if self.layer_devices else self.device
+            mod.embed_tokens.to(embed_dev)
+        if (
             mod.is_last
             and not is_tied
             and isinstance(mod.lm_head, nn.Linear)
@@ -5658,6 +5764,7 @@ class TorchStageBackend:
                         rank=int(getattr(mod, "_tp_rank", 0)),
                         world_size=self.tp_size,
                         group=getattr(mod, "_tp_group", None),
+                        device=self.tail_device,
                     )
                 except Exception:
                     pass
@@ -5666,6 +5773,8 @@ class TorchStageBackend:
                     mod.lm_head = _ParallelLmHead(mod.lm_head, unique_cuda_devs, self.tail_device)
                 except Exception:
                     pass
+        if mod.lm_head is not None and self.device.type == "cuda" and not isinstance(mod.lm_head, (_ParallelLmHead, _DistributedParallelLmHead)):
+            mod.lm_head.to(self.tail_device)
         self.mtp_config = detect_native_mtp_config(model_dir)
         self.eagle3_head = None
         self.mtp_head = None
@@ -5686,8 +5795,13 @@ class TorchStageBackend:
                 resolved_eagle_dir = None
         if mod.is_last and resolved_eagle_dir:
             try:
-                shared_emb = mod.embed_tokens.weight if mod.embed_tokens is not None else None
-                if shared_emb is None:
+                shared_emb_mod = mod.embed_tokens if isinstance(mod.embed_tokens, _DistributedParallelEmbedding) else None
+                shared_emb = (
+                    mod.embed_tokens.weight
+                    if (mod.embed_tokens is not None and shared_emb_mod is None)
+                    else None
+                )
+                if shared_emb is None and shared_emb_mod is None:
                     # On multi-stage Stage N-1, load embed_tokens.weight directly from model shards (or tied lm_head).
                     mpath = Path(model_dir)
                     idx_file = mpath / "model.safetensors.index.json"
@@ -5719,7 +5833,11 @@ class TorchStageBackend:
                     num_target_layers=self.num_layers,
                     max_seq_len=self.max_seq_len,
                     shared_embed_weight=shared_emb,
+                    shared_embed_module=shared_emb_mod,
                     shared_lm_head=mod.lm_head,
+                    tp_size=self.tp_size,
+                    tp_rank=int(getattr(mod, "_tp_rank", 0)),
+                    tp_group=getattr(mod, "_tp_group", None),
                 )
                 self.eagle3_tap_layers = list(self.eagle3_head.tap_layers)
             except Exception:

@@ -167,7 +167,8 @@ export class HeadCoordinator {
         let eagle3Repo = null;
         let eagle3TapLayers = null;
         let autoDraftRepo = null;
-        const lastStageBackend = tailSplit ? headInfo?.backend : orderedRemotes.at(-1)?.info?.backend;
+        const headIsLast = Boolean(!useAllCloud && !tailSplit && orderedRemotes.length === 0);
+        const lastStageBackend = (tailSplit || headIsLast) ? headInfo?.backend : orderedRemotes.at(-1)?.info?.backend;
         const discoverClient = headWorker?.client ?? orderedRemotes.at(-1)?.client ?? null;
         if (discoverClient && !draftDir && speculativeMode !== 'off' && autoEagle3 !== false && lastStageBackend === 'torch') {
           try {
@@ -177,7 +178,7 @@ export class HeadCoordinator {
               repo_id: modelInfo.repo,
               num_layers: modelInfo.numLayers,
               hidden_size: modelInfo.hiddenSize,
-              vocab_size: Number(modelInfo.config?.vocab_size || 0),
+              vocab_size: Number(modelInfo.config?.vocab_size || modelInfo.config?.text_config?.vocab_size || 0),
             })).meta;
             if (disc?.found && disc.repo_id && Array.isArray(disc.tap_layers) && disc.tap_layers.length >= 1) {
               eagle3Repo = disc.repo_id;
@@ -434,12 +435,23 @@ export class HeadCoordinator {
     progress.setPlannedStageStatus(s => s.role === 'local' || s.role === 'local-tail', 'loading');
     const envTp = Math.max(0, Math.min(8, Math.floor(Number(process.env.USWARM_LOCAL_TP || 0) || 0)));
     const gpuCount = Number(headInfo?.gpu_count || 1);
+    const tcfg = modelInfo.config?.text_config || modelInfo.config || {};
+    const numHeads = Number(tcfg.num_attention_heads || 0);
+    const numKvHeads = Number(tcfg.num_key_value_heads || numHeads);
+    const interSize = Number(tcfg.intermediate_size || 0);
     const isMistral5 = Boolean(modelInfo.config?.hybrid_layer_pattern && modelInfo.config?.residual?.wide_residual);
     let desiredTp = envTp > 0 ? envTp : 1;
-    if (desiredTp === 1 && envTp === 0 && isMistral5 && backend !== 'mlx' && headInfo?.supports_tp && gpuCount >= 2 && !tailSplit) {
+    if (desiredTp === 1 && envTp === 0 && backend !== 'mlx' && headInfo?.supports_tp && gpuCount >= 2 && !tailSplit) {
       let pow2 = 1;
       while (pow2 * 2 <= Math.min(gpuCount, 8)) pow2 *= 2;
-      desiredTp = pow2;
+      if (isMistral5) {
+        desiredTp = pow2;
+      } else if (!isMoeModel(modelInfo) && !tcfg.kv_lora_rank && numHeads > 0 && numKvHeads > 0) {
+        while (pow2 > 1 && (numHeads % pow2 !== 0 || numKvHeads % pow2 !== 0 || (interSize > 0 && interSize % pow2 !== 0))) {
+          pow2 >>= 1;
+        }
+        if (pow2 > 1) desiredTp = pow2;
+      }
     }
     const curTp = Number(headWorker.info?.tp_size || 1);
     if (headWorker.client.closed || (desiredTp > 1 && curTp !== desiredTp)) {
@@ -464,7 +476,7 @@ export class HeadCoordinator {
       ...(explicitDraftIsRepo ? { draft_repo: draftDir } : (autoDraftRepo ? { draft_repo: autoDraftRepo } : {})),
       ...(effectiveQuantizeBits ? { quantize_bits: effectiveQuantizeBits } : {}),
       ...(eagle3TapLayers ? { eagle3_tap_layers: eagle3TapLayers } : {}),
-      ...(tailSplit && eagle3Repo ? { eagle3_repo: eagle3Repo } : {}),
+      ...((tailSplit || headSplit.end_layer >= modelInfo.numLayers) && eagle3Repo ? { eagle3_repo: eagle3Repo } : {}),
     })).meta };
     if (headMaxVramMb > 0 && Number(openMeta.vram_mb) > 0) openMeta.vram_mb = Math.min(Number(openMeta.vram_mb), headMaxVramMb);
     if (headMaxVramMb > 0 && openMeta.tail_info && Number(openMeta.tail_info.vram_mb) > 0) {

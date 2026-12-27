@@ -20,7 +20,7 @@ import type { FrameMeta } from '../pipeline-wire.ts';
 import { enforceShardDiskCap, ensureStageShards, hasAllStageShards, resolveShardRevision } from '../pipeline-shards.ts';
 import { startCoopOpenAiBridge } from './coop-access.ts';
 import { extractHost, localDirectHosts } from './direct-hosts.ts';
-import { describeModelDir, resolveHelperModelDir } from './model-dir.ts';
+import { describeModelDir, isMoeModel, resolveHelperModelDir } from './model-dir.ts';
 import { RemoteStageClient } from './remote-stage-client.ts';
 import { validateRemoteShardOrigin, validateRemoteShardPath } from './remote-shard-paths.ts';
 import { spawnStageWorker } from './stage-worker.ts';
@@ -633,7 +633,25 @@ export class HelperHost {
     }
     reporter.send('loading', reporter.last);
     const envTp = Math.max(0, Math.min(8, Math.floor(Number(process.env.USWARM_LOCAL_TP || 0) || 0)));
-    const reqTp = Math.max(1, Math.min(8, Math.floor(Number(frame.meta.tp_size || envTp || 1) || 1)));
+    let reqTp = Math.max(1, Math.min(8, Math.floor(Number(frame.meta.tp_size || envTp || 1) || 1)));
+    const gpuCount = Number(session.worker?.info?.gpu_count || 1);
+    if (reqTp === 1 && !frame.meta.tp_size && envTp === 0 && session.backend !== 'mlx' && session.worker?.info?.supports_tp && gpuCount >= 2) {
+      const tcfg = resolvedInfo.config?.text_config || resolvedInfo.config || {};
+      const numHeads = Number(tcfg.num_attention_heads || 0);
+      const numKvHeads = Number(tcfg.num_key_value_heads || numHeads);
+      const interSize = Number(tcfg.intermediate_size || 0);
+      const isMistral5 = Boolean(resolvedInfo.config?.hybrid_layer_pattern && resolvedInfo.config?.residual?.wide_residual);
+      let pow2 = 1;
+      while (pow2 * 2 <= Math.min(gpuCount, 8)) pow2 *= 2;
+      if (isMistral5) {
+        reqTp = pow2;
+      } else if (!isMoeModel(resolvedInfo) && !tcfg.kv_lora_rank && numHeads > 0 && numKvHeads > 0) {
+        while (pow2 > 1 && (numHeads % pow2 !== 0 || numKvHeads % pow2 !== 0 || (interSize > 0 && interSize % pow2 !== 0))) {
+          pow2 >>= 1;
+        }
+        if (pow2 > 1) reqTp = pow2;
+      }
+    }
     const curTp = Number(session.worker?.info?.tp_size || session.tpSize || 1);
     if (session.worker.client.closed || (reqTp > 1 && curTp !== reqTp)) {
       log.warn(`[pipeline-helper] ${session.worker.client.closed ? 'Stage worker closed before OP_OPEN' : `Respawning stage worker with TP=${reqTp}`}…`);

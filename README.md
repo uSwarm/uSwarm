@@ -108,7 +108,8 @@ Splitting an LLM across remote GPUs normally hits two hard walls: **tensor paral
 These figures are the maintainer's own measured runs on rented and personal hardware ([measured benchmarks](docs/15-pipeline-cluster.md#measured-benchmarks)); no script in this repository reproduces them, so treat them as examples of what the GPU Pool can do, not guarantees.
 
 - **Single-peer / local hosting (0 hops):** network latency is paid **once** before the first token; tokens then stream at the GPU's own speed.
-- **`2× AMD Radeon AI PRO R9700 (64 GB)` (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, TP=2 + MTP):** **92.6–93.1 tok/s** (`0.15 s` TTFT) locally, and **90.9 tok/s** (`0.22 s` TTFT) streamed remotely to a MacBook over encrypted iroh QUIC (~45 ms RTT).
+- **`2× AMD Radeon AI PRO R9700 (64 GB)` (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, TP=2 + MTP, `b=1`):** **92.6–93.1 tok/s** (`0.15 s` TTFT) locally, and **90.9 tok/s** (`0.22 s` TTFT) streamed remotely to a MacBook over encrypted iroh QUIC (~45 ms RTT).
+- **`2× AMD Radeon AI PRO R9700 (64 GB)` (`meta-models/Muse-Glimmer-1.5-30B`, full 53.1 GB BF16, `b=1`):** **10.5 tok/s** baseline (`TP=1`) → **40.0–42.0 tok/s** coding (`3.8–4.0×`) and **57.3 tok/s** math/reasoning (`5.5×`, `4.88 tok/step`, `0.12 s` TTFT) with automatic `TP=2` + official `DFlash2` (`meta-models/Muse-Glimmer-1.5-30B-assistant`, `block_size=16`).
 - **LAN tensor lane (pinned TLS):** measured **14.22 Gbps** (~95–98% of local multi-GPU speed).
 - **Heterogeneous hardware:** mix **Apple Silicon (M1–M5, MLX)**, **NVIDIA CUDA (RTX 3090/4090/5090, T4, L4, L40S, H100)** and **AMD ROCm** GPUs in one pool; each device downloads only its layer shards.
 
