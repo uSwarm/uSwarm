@@ -2223,7 +2223,6 @@ class DFlashDraftHead(nn.Module):
             raise RuntimeError("DFlashDraftHead requires target embed_tokens.weight")
         if shared_lm_head is None:
             raise RuntimeError("DFlashDraftHead requires target lm_head")
-        self.lm_head = shared_lm_head
 
         # Precompute RoPE cos/sin table (supports partial_rotary_factor!).
         rope_params = raw_cfg.get("rope_parameters") or raw_cfg.get("rope_scaling") or {}
@@ -2237,7 +2236,10 @@ class DFlashDraftHead(nn.Module):
         self.register_buffer("_rope_cos", emb.cos().to(device=device, dtype=dtype), persistent=False)
         self.register_buffer("_rope_sin", emb.sin().to(device=device, dtype=dtype), persistent=False)
 
+        # Move draft-owned layers first, then bind shared target lm_head so multi-GPU
+        # sharded heads (_ParallelLmHead) keep their per-GPU shard placement intact.
         self.to(device=device, dtype=dtype)
+        self.lm_head = shared_lm_head
         self.eval()
         self.sessions: Dict[str, _DFlashSessionState] = {}
 

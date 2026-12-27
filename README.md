@@ -108,6 +108,7 @@ Splitting an LLM across remote GPUs normally hits two hard walls: **tensor paral
 These figures are the maintainer's own measured runs on rented and personal hardware ([measured benchmarks](docs/15-pipeline-cluster.md#measured-benchmarks)); no script in this repository reproduces them, so treat them as examples of what the GPU Pool can do, not guarantees.
 
 - **Single-peer / local hosting (0 hops):** network latency is paid **once** before the first token; tokens then stream at the GPU's own speed.
+- **`2× AMD Radeon AI PRO R9700 (64 GB)` (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, TP=2 + MTP):** **92.6–93.1 tok/s** (`0.15 s` TTFT) locally, and **90.9 tok/s** (`0.22 s` TTFT) streamed remotely to a MacBook over encrypted iroh QUIC (~45 ms RTT).
 - **LAN tensor lane (pinned TLS):** measured **14.22 Gbps** (~95–98% of local multi-GPU speed).
 - **Heterogeneous hardware:** mix **Apple Silicon (M1–M5, MLX)**, **NVIDIA CUDA (RTX 3090/4090/5090, T4, L4, L40S, H100)** and **AMD ROCm** GPUs in one pool; each device downloads only its layer shards.
 
@@ -169,7 +170,7 @@ See [docs/README.md](docs/README.md) for the complete documentation map. AI tool
 
 µSwarm is neutral, open-source developer software licensed under the [MIT License](LICENSE):
 
-- **No central service, no hosted weights, no fees:** µSwarm trains no models, ships no model weights, operates no central inference servers or hosted trackers, and is 100% free P2P with no payments or fees.
+- **No central service, no hosted weights, no fees:** µSwarm trains no models, ships no model weights, operates no central inference servers or hosted trackers, and the MIT-licensed core is 100% free P2P with no central servers or fees.
 - **Private and license-checked by default:** local models are never shared until you opt in. A model reaches the public network only when its license is known to allow sharing, or on your per-model override where the license does not forbid it; choose Swarms to grant access only to current private groups ([Safety and licenses](docs/11-safety-and-licenses.md)).
 - **Inference only, with explicit trust controls:** µSwarm performs inference only (no distributed training), lets you lock any chat to **This device**, **My devices**, **Friends & Groups**, or **Anyone** (enforced server-side), scans locally for secrets and PII before sending off-device, checks strangers' requests before answering them (`blocked-terms.txt` and an optional safety model), and pauses sharing or stays private in one click.
 - **Operator responsibility:** each node operator chooses which engines and open-weight models to download, seed or serve, and is solely responsible for complying with model licenses, intellectual-property rights, export regulations and the law where they run a node.

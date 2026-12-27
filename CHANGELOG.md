@@ -14,6 +14,9 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 - **Downloads never replace what is already there (`disk-access.ts`):** a download whose name, made from peers' claims, is already taken in `models_dir` fails instead of deleting the folder or file that holds it.
 - **Smaller GPU Pool fixes:** a tensor-parallel restart keeps the owner's GPU choice (`visibleDevices`); `max_seq_len` is taken only from the owner's own machines; a contributor holds at most `MAX_COOP_STREAMS_PER_PEER` (2) co-op chats at once; and remote control can no longer open the file picker on a paired machine (it blocked a path that does not exist).
 
+### Fixed
+- **Multi-GPU `_ParallelLmHead` + DFlash2 device preservation (`stage_torch.py`, `eagle3.py`):** bind `shared_lm_head` after `DFlashDraftHead.to(device)` and override `_ParallelLmHead._apply` so parent `.to(tail_device)` calls never collapse multi-GPU `lm_head` shards onto a single GPU and trigger cross-device `wrapper_CUDA_mm` crashes on multi-GPU ROCm/CUDA stages.
+
 ## [0.1.4] - 2026-12-18
 
 ### Added

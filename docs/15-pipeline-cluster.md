@@ -85,6 +85,13 @@ The maintainers measured these on one setup: an Apple M5 Max (MLX, 4-bit) and an
 | Internet, one request, speculative decoding (`k=8`) | 43.4 tok/s |
 | Internet, 16 requests at once | 212.0 tok/s |
 
+Additional measured runs on `2× AMD Radeon AI PRO R9700 (64 GB)` serving `mistralai/NemoChonk-Nano-95B-A7B-Preview` (TP=2 + native MTP):
+
+| Scenario | Speed | First token |
+|---|---|---|
+| `2× AMD Radeon AI PRO R9700 (64 GB)`, TP=2 + MTP, local | 92.6–93.1 tok/s | 0.15 s TTFT |
+| `2× AMD Radeon AI PRO R9700 (64 GB)` → MacBook over encrypted iroh QUIC (~45 ms RTT) | 90.9 tok/s | 0.22 s TTFT |
+
 ### Measure a local three-node pool
 
 On Apple Silicon, set `USWARM_PIPELINE_MLX_PYTHON` and `USWARM_PIPELINE_TORCH_PYTHON` to the Python executables for the MLX and PyTorch workers. Set `USWARM_PIPELINE_MODEL` to a local model directory both workers support. From the repository root after `npm ci`, run

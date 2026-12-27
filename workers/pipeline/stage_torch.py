@@ -3691,6 +3691,23 @@ class _ParallelLmHead(nn.Module):
         self._biases = biases
         self._x_bufs: Dict[Tuple[int, Tuple[int, ...], torch.dtype], torch.Tensor] = {}
 
+    def _apply(self, fn: Any, recurse: bool = True) -> "_ParallelLmHead":
+        # Preserve each shard's assigned GPU device even if an ancestor calls `.to(tail_device)`.
+        for idx, dev in enumerate(self.devices):
+            w = self.shards[idx]
+            applied = fn(w)
+            if applied.device != dev:
+                applied = applied.to(device=dev)
+            self.shards[idx] = nn.Parameter(applied.detach().contiguous(), requires_grad=False)
+            b = self._biases[idx]
+            if b is not None:
+                applied_b = fn(b)
+                if applied_b.device != dev:
+                    applied_b = applied_b.to(device=dev)
+                self._biases[idx] = nn.Parameter(applied_b.detach().contiguous(), requires_grad=False)
+        self._x_bufs.clear()
+        return self
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.device != self.tail_device:
             x = x.to(device=self.tail_device, non_blocking=True)
@@ -3701,21 +3718,22 @@ class _ParallelLmHead(nn.Module):
         done_events: List[Optional[torch.cuda.Event]] = [None] * len(self.devices)
         # Kick off remote GPU slices first so PCIe copy overlaps with local compute.
         for idx in range(1, len(self.devices)):
-            dev = self.devices[idx]
-            st = self._streams[idx]
+            w = self.shards[idx]
+            dev = w.device
+            st = self._streams[idx] if dev == self.devices[idx] else torch.cuda.current_stream(dev)
             with torch.cuda.device(dev), torch.cuda.stream(st):
                 st.wait_event(ev_in)
                 if x.numel() <= 32 * self.in_features:
                     key = (idx, tuple(x.shape), x.dtype)
                     buf = self._x_bufs.get(key)
-                    if buf is None:
+                    if buf is None or buf.device != dev:
                         buf = torch.empty_like(x, device=dev)
                         self._x_bufs[key] = buf
                     buf.copy_(x, non_blocking=True)
                     x_d = buf
                 else:
                     x_d = x.to(device=dev, non_blocking=True)
-                partials[idx] = torch.nn.functional.linear(x_d, self.shards[idx], self._biases[idx])
+                partials[idx] = torch.nn.functional.linear(x_d, w, self._biases[idx])
                 ev = torch.cuda.Event()
                 ev.record(st)
                 done_events[idx] = ev
