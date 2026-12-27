@@ -92,7 +92,8 @@ Additional measured runs on `2× AMD Radeon AI PRO R9700 (64 GB)` (`b=1`, `temp=
 | `mistralai/NemoChonk-Nano-95B-A7B-Preview`, TP=2 + MTP, local (`b=1`) | 92.6–93.1 tok/s | 0.15 s TTFT |
 | `mistralai/NemoChonk-Nano-95B-A7B-Preview` → MacBook over encrypted iroh QUIC (~45 ms RTT, `b=1`) | 90.9 tok/s | 0.22 s TTFT |
 | `meta-models/Muse-Glimmer-1.5-30B` (full 53.1 GB BF16), TP=1 baseline (`b=1`) | 10.5 tok/s | 0.16 s TTFT |
-| `meta-models/Muse-Glimmer-1.5-30B` (BF16), auto TP=2 + DFlash2 (`Muse-Glimmer-1.5-30B-assistant`), coding / math (`b=1`) | 40.0–42.0 / 57.3 tok/s (3.8–5.5×) | 0.12–0.19 s TTFT |
+| `meta-models/Muse-Glimmer-1.5-30B` (BF16), auto TP=2 + DFlash2 (`Muse-Glimmer-1.5-30B-assistant`), local coding / math (`b=1`) | 40.0–42.0 / 57.3 tok/s (3.8–5.5×) | 0.18–0.21 s TTFT |
+| `meta-models/Muse-Glimmer-1.5-30B` (BF16) → cloud peer over encrypted WAN iroh QUIC (`~45 ms` relay, `b=1`) | 42.1 / 57.4 tok/s (~100% retained) | 0.22–0.23 s TTFT |
 
 ### Measure a local three-node pool
 
